@@ -1,0 +1,47 @@
+@startuml
+title Sequence: Read orders list & Update order status (with caching)
+
+actor Operator as O
+participant "MES UI / Shop UI" as UI
+participant "Shop API / CRM API" as API
+participant "Redis Cache (orders:list:user:{user_id})" as Cache
+participant "PostgreSQL (Shop DB / MES DB)" as DB
+participant "RabbitMQ" as MQ
+participant "MES Worker" as MES
+participant "Redis PubSub" as PubSub
+
+== Read orders list ==
+O -> UI : Click "My orders" / refresh
+UI -> API : GET /orders?user_id=U
+API -> Cache : GET orders:list:user:U
+alt cache hit
+    Cache --> API : cached JSON list
+    API --> UI : 200 OK (cached payload)
+else cache miss
+    Cache --> API : (miss)
+    API -> DB : SELECT * FROM orders WHERE user_id=U ORDER BY created_at DESC LIMIT N
+    DB --> API : rows
+    API -> Cache : SET orders:list:user:U = JSON(rows) EX TTL=30s
+    Cache --> API : OK
+    API --> UI : 200 OK (fresh payload)
+end
+
+== Update order status ==
+O -> UI : operator sets status -> "IN_PROGRESS"
+UI -> API : POST /orders/{id}/status {new_status}
+API -> DB : BEGIN; UPDATE orders SET status=new_status WHERE id=...; COMMIT
+DB --> API : updated
+note right of API : After DB write, API must propagate change\nso caches and other services are consistent
+API -> MQ : publish "order_status_changed" {order_id, old, new, actor}
+MQ --> MES : deliver event (consumer may pick)
+API -> PubSub : PUBLISH invalidate_key orders:list:user:U
+PubSub --> Cache : invalidation message (or direct DEL)
+Cache -> Cache : DEL orders:list:user:U
+Cache --> API : DEL OK
+API --> UI : 200 OK
+note over MES: MES consumer processes event asynchronously
+MQ -> MES : message with order id
+MES -> MES : process (calc etc)
+MES -> DB : update mes specific data
+MES -> PubSub : optionally publish cache invalidation for order:detail:id
+@enduml
